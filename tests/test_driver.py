@@ -202,6 +202,51 @@ def test_stop_skips_motion_after_safety_stop(can_mock, monkeypatch, caplog):
     assert any("skipping stop trajectory" in r.message for r in caplog.records)
 
 
+def test_stop_can_skip_motion_without_safety_latch(can_mock, monkeypatch):
+    driver = SingleArmDriver("right_arm")
+    driver.started = True
+    driver._on_stop = lambda: pytest.fail("stop trajectory should be skipped")
+    calls = []
+    driver.openarm.disable_all = lambda: calls.append("disable")
+    monkeypatch.setattr(driver_module.time, "sleep", lambda _: None)
+
+    driver.stop(run_trajectory=False)
+
+    assert calls == ["disable"]
+    assert not driver.started
+    assert driver.safety_stop_reason is None
+
+
+def test_stop_attempts_disable_when_trajectory_raises(can_mock):
+    driver = SingleArmDriver("right_arm")
+    driver.started = True
+    calls = []
+
+    def fail_trajectory():
+        raise RuntimeError("trajectory failed")
+
+    driver._on_stop = fail_trajectory
+    driver.openarm.disable_all = lambda: calls.append("disable")
+    with pytest.raises(RuntimeError, match="trajectory failed"):
+        driver.stop()
+
+    assert calls == ["disable"]
+    assert not driver.started
+
+
+def test_disable_failure_is_not_reported_as_stopped(can_mock):
+    driver = SingleArmDriver("right_arm")
+    driver.started = True
+
+    def fail_disable():
+        raise RuntimeError("disable failed")
+
+    driver.openarm.disable_all = fail_disable
+    with pytest.raises(RuntimeError, match="disable failed"):
+        driver.stop(run_trajectory=False)
+    assert driver.started
+
+
 def test_safety_stop_reason_is_read_only(can_mock):
     driver = SingleArmDriver("right_arm", safety_checker=RejectAfterChecker(0))
     assert driver.safety_stop_reason is None

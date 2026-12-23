@@ -95,6 +95,12 @@ An explicit `stop()` skips the return trajectory after a latch, logs the reason,
 and calls `disable_all()`. If a safety rejection interrupts a normal stop
 trajectory, `stop()` still proceeds to disable the motors.
 
+`stop(run_trajectory=False)` skips the trajectory even when no safety fault is
+latched. This lets a node disable motors after an input or runtime error without
+creating new position targets. The default remains `True`. A stop-trajectory
+exception still attempts `disable_all()` before propagating; disable failures
+also propagate. Returning successfully does not verify hardware acknowledgement.
+
 After inspecting and resolving the cause, recover with `stop()` followed by
 `start()`. Starting clears the latch and synchronizes the command baseline to
 the position read from the motors before sending the startup trajectory.

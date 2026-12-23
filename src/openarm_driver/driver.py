@@ -255,24 +255,26 @@ class SingleArmDriver:
         self.started = True
         return True
 
-    def stop(self):
-        """Stop the arm."""
-        if self._safety_stop_reason is None:
-            if self._on_stop() is False or self._safety_stop_reason is not None:
+    def stop(self, *, run_trajectory: bool = True):
+        """Disable the arm, optionally running its configured stop trajectory."""
+        try:
+            if run_trajectory and self._safety_stop_reason is None:
+                if self._on_stop() is False or self._safety_stop_reason is not None:
+                    logger.warning(
+                        "%s: stop trajectory interrupted; disabling motors",
+                        self.arm_side,
+                    )
+            elif self._safety_stop_reason is not None:
                 logger.warning(
-                    "%s: stop trajectory interrupted; disabling motors",
+                    "%s: skipping stop trajectory after safety stop: %s; disabling motors",
                     self.arm_side,
+                    self._safety_stop_reason,
                 )
-        else:
-            logger.warning(
-                "%s: skipping stop trajectory after safety stop: %s; disabling motors",
-                self.arm_side,
-                self._safety_stop_reason,
-            )
-        self.openarm.disable_all()
+        finally:
+            self.openarm.disable_all()
+            self.started = False
         self.set_latest_state(timeout_us=1000)
         time.sleep(1)
-        self.started = False
 
     def get_health(self) -> tuple[list[str], dict]:
         """Return the current per-axis status and bus state.

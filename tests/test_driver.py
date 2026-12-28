@@ -19,9 +19,11 @@ import numpy as np
 import pytest
 
 from openarm_driver import driver as driver_module
+from openarm_driver import health as health_module
 from openarm_driver.base_safety import CheckResult
 from openarm_driver.config import get_default_config
 from openarm_driver.driver import SingleArmDriver
+from openarm_driver.health import _HealthMonitor
 from openarm_driver.safety import JointPosChecker, JointVelocityChecker
 
 
@@ -68,7 +70,7 @@ class CounterFake:
 
 class BusFake:
     def __init__(self):
-        for name in driver_module._BUS_COUNTER_NAMES:
+        for name in health_module._BUS_COUNTER_NAMES:
             setattr(self, name, CounterFake())
 
 
@@ -541,9 +543,8 @@ def test_driver_caps_command_dt(can_mock, monkeypatch):
 
 # --- bus and per-axis health reporting -------------------------------------
 #
-# These drive the private reporting helpers directly rather than going
-# through SingleArmDriver.__init__, which would pay the commutation-settling
-# loop for every case.
+# The _HealthMonitor tests build the monitor directly from the fakes below,
+# without a SingleArmDriver.
 
 
 class CollectionFake:
@@ -574,40 +575,17 @@ class OpenArmFake:
         return self.unmatched
 
 
-def make_health_driver(openarm, collections=(), axes=()):
-    driver = SingleArmDriver.__new__(SingleArmDriver)
-    driver.arm_side = "right_arm"
-    driver.can_interface = "can0"
-    driver.openarm = openarm
-    driver._health_collections = list(collections)
-    driver._health_axes = list(axes)
-    driver._axis_was_stale = [False] * len(driver._health_axes)
-    driver._axis_had_error = [False] * len(driver._health_axes)
-    driver._axis_last_sent = [0] * len(driver._health_axes)
-    driver._axis_last_recv = [0] * len(driver._health_axes)
-    driver._axis_unanswered_since = [None] * len(driver._health_axes)
-    driver._bus_counter_log = driver_module._IncrementReporter(
-        driver_module.FAULT_LOG_COOLDOWN_S
-    )
-    driver._unmatched_log = driver_module._IncrementReporter(
-        driver_module.FAULT_LOG_COOLDOWN_S
-    )
-    driver._link_was_down = False
-    driver._health_checked_at = 0.0
-    return driver
-
-
 def test_bus_counter_logs_once_per_increment(caplog):
     bus = BusFake()
-    driver = make_health_driver(OpenArmFake(bus))
+    monitor = _HealthMonitor(OpenArmFake(bus), "right_arm", "can0", [], [])
 
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(0.0)
+        monitor._log_bus_health(0.0)
     assert caplog.records == []
 
     bus.bus_off.count = 1
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(1.0)
+        monitor._log_bus_health(1.0)
     assert any("bus_off" in r.getMessage() for r in caplog.records)
 
     # A latched counter that has not moved must not be reported again; at
@@ -615,141 +593,215 @@ def test_bus_counter_logs_once_per_increment(caplog):
     # the cooldown, so silence here is about the count, not the rate limit.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(1.0 + driver_module.FAULT_LOG_COOLDOWN_S * 2)
+        monitor._log_bus_health(1.0 + health_module.FAULT_LOG_COOLDOWN_S * 2)
     assert caplog.records == []
 
 
 def test_carrier_loss_and_recovery_each_log_once(caplog):
     openarm = OpenArmFake(BusFake(), link_running=False)
-    driver = make_health_driver(openarm)
+    monitor = _HealthMonitor(openarm, "right_arm", "can0", [], [])
 
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_bus_health(0.0)
+        monitor._log_bus_health(0.0)
     assert any("lost carrier" in r.getMessage() for r in caplog.records)
 
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_bus_health(1.0)
+        monitor._log_bus_health(1.0)
     assert caplog.records == []
 
     openarm.link_running = True
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_bus_health(2.0)
+        monitor._log_bus_health(2.0)
     assert any("carrier restored" in r.getMessage() for r in caplog.records)
 
 
 def test_unmatched_frame_reports_only_new_ones(caplog):
     unmatched = {0x00: 3}
-    driver = make_health_driver(OpenArmFake(BusFake(), unmatched=unmatched))
+    openarm = OpenArmFake(BusFake(), unmatched=unmatched)
+    monitor = _HealthMonitor(openarm, "right_arm", "can0", [], [])
 
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(0.0)
+        monitor._log_bus_health(0.0)
     assert any("0x00" in r.getMessage() for r in caplog.records)
 
     # Past the cooldown, so silence means the count did not move.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(driver_module.FAULT_LOG_COOLDOWN_S * 2)
+        monitor._log_bus_health(health_module.FAULT_LOG_COOLDOWN_S * 2)
     assert caplog.records == []
 
 
-def test_axis_silence_reported_only_after_the_timeout(caplog, monkeypatch):
-    clock = [100.0]
-    monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock[0])
+def test_axis_silence_reported_only_after_the_timeout(caplog):
+    now = 100.0
     link = LinkStatsFake()
     collection = CollectionFake(link, MotorStub())
-    driver = make_health_driver(
-        OpenArmFake(BusFake()), collections=[collection], axes=[("arm[0]", 0, 0)]
+    monitor = _HealthMonitor(
+        OpenArmFake(BusFake()), "right_arm", "can0", [collection], [("arm[0]", 0, 0)]
     )
 
     # Answered: healthy, nothing to say.
     link.ask(answered=True)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert caplog.records == []
 
     # First unanswered command only starts the clock. Reporting here is what
     # made every axis look silent on the very first cycle.
     link.ask(answered=False)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert caplog.records == []
 
     # Still inside the timeout.
-    clock[0] += driver_module.AXIS_STALE_TIMEOUT_S / 2
+    now += health_module.AXIS_STALE_TIMEOUT_S / 2
     link.ask(answered=False)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert caplog.records == []
 
-    clock[0] += driver_module.AXIS_STALE_TIMEOUT_S
+    now += health_module.AXIS_STALE_TIMEOUT_S
     link.ask(answered=False)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert any("went silent" in r.getMessage() for r in caplog.records)
 
     caplog.clear()
-    clock[0] += 1.0
+    now += 1.0
     link.ask(answered=False)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert caplog.records == []
 
     link.ask(answered=True)
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(clock[0])
+        monitor._log_axis_health(now)
     assert any("responding again" in r.getMessage() for r in caplog.records)
 
 
-def test_axis_not_addressed_is_not_called_silent(caplog, monkeypatch):
+def test_axis_not_addressed_is_not_called_silent(caplog):
     # Polling without sending anything -- fetch_state(refresh=False) in a
     # loop -- must not be read as the motor having gone quiet.
-    clock = [100.0]
-    monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock[0])
+    now = 100.0
     link = LinkStatsFake()
     collection = CollectionFake(link, MotorStub())
-    driver = make_health_driver(
-        OpenArmFake(BusFake()), collections=[collection], axes=[("arm[0]", 0, 0)]
+    monitor = _HealthMonitor(
+        OpenArmFake(BusFake()), "right_arm", "can0", [collection], [("arm[0]", 0, 0)]
     )
     link.ask(answered=True)
-    driver._log_axis_health(clock[0])
+    monitor._log_axis_health(now)
 
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
         for _ in range(5):
-            clock[0] += driver_module.AXIS_STALE_TIMEOUT_S
-            driver._log_axis_health(clock[0])
+            now += health_module.AXIS_STALE_TIMEOUT_S
+            monitor._log_axis_health(now)
 
     assert caplog.records == []
 
 
 def test_motor_fault_named_in_log_and_cleared(caplog, monkeypatch):
     monkeypatch.setattr(
-        driver_module.oa,
+        health_module.oa,
         "motor_error_to_string",
         lambda code: "OVERCURRENT" if code == 0xA else "UNKNOWN",
         raising=False,
     )
     motor = MotorStub()
     collection = CollectionFake(LinkStatsFake(), motor)
-    driver = make_health_driver(
-        OpenArmFake(BusFake()), collections=[collection], axes=[("arm[0]", 0, 0)]
+    monitor = _HealthMonitor(
+        OpenArmFake(BusFake()), "right_arm", "can0", [collection], [("arm[0]", 0, 0)]
     )
 
     motor.error = True
     motor.code = 0xA
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(0.0)
+        monitor._log_axis_health(0.0)
     assert any("OVERCURRENT" in r.getMessage() for r in caplog.records)
 
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(1.0)
+        monitor._log_axis_health(1.0)
     assert caplog.records == []
 
     motor.error = False
     with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
-        driver._log_axis_health(2.0)
+        monitor._log_axis_health(2.0)
     assert any("error cleared" in r.getMessage() for r in caplog.records)
+
+
+def test_check_reports_bus_and_axes_at_most_once_per_interval(caplog):
+    bus = BusFake()
+    openarm = OpenArmFake(bus)
+    motor = MotorStub()
+    collection = CollectionFake(LinkStatsFake(), motor)
+    monitor = _HealthMonitor(
+        openarm, "right_arm", "can0", [collection], [("arm[0]", 0, 0)]
+    )
+
+    # A check that is due looks at the bus and at every axis.
+    bus.bus_off.count = 1
+    motor.error = True
+    with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
+        monitor.check(100.0)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("bus_off" in m for m in messages)
+    assert any("arm[0] reports" in m for m in messages)
+
+    # Within the interval nothing is read, so a new fault waits for the next
+    # check that is due.
+    caplog.clear()
+    openarm.link_running = False
+    with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
+        monitor.check(100.0 + health_module.HEALTH_CHECK_INTERVAL_S / 2)
+    assert caplog.records == []
+
+    with caplog.at_level(logging.INFO, logger="openarm_driver.driver"):
+        monitor.check(100.0 + health_module.HEALTH_CHECK_INTERVAL_S * 2)
+    assert any("lost carrier" in r.getMessage() for r in caplog.records)
+
+
+def test_snapshot_reports_each_axis_and_the_bus(monkeypatch):
+    # What get_health() returns: a status per axis in axes order, SILENT for
+    # one that stopped answering, then the carrier and every bus counter.
+    monkeypatch.setattr(
+        health_module.oa,
+        "motor_error_to_string",
+        lambda code: "OVERCURRENT" if code == 0xA else "ENABLED",
+        raising=False,
+    )
+    silent_link = LinkStatsFake()
+    faulty = MotorStub()
+    faulty.code = 0xA
+    bus = BusFake()
+    monitor = _HealthMonitor(
+        OpenArmFake(bus, link_running=False),
+        "right_arm",
+        "can0",
+        [
+            CollectionFake(LinkStatsFake(), MotorStub()),
+            CollectionFake(silent_link, MotorStub()),
+            CollectionFake(LinkStatsFake(), faulty),
+        ],
+        [("arm[0]", 0, 0), ("arm[1]", 1, 0), ("gripper", 2, 0)],
+    )
+    # arm[1] goes unanswered past the timeout, and the carrier drops.
+    now = 100.0
+    for _ in range(3):
+        silent_link.ask(answered=False)
+        monitor._log_axis_health(now)
+        now += health_module.AXIS_STALE_TIMEOUT_S
+    monitor._log_bus_health(now)
+    # A different count on each counter, so a mix-up between them shows.
+    for count, name in enumerate(health_module._BUS_COUNTER_NAMES):
+        getattr(bus, name).count = count
+
+    motor_status, bus_state = monitor.snapshot()
+
+    assert motor_status == ["ENABLED", "SILENT", "OVERCURRENT"]
+    assert bus_state == {
+        "carrier": False,
+        **{name: count for count, name in enumerate(health_module._BUS_COUNTER_NAMES)},
+    }
 
 
 def test_state_update_reports_health(can_mock, caplog, monkeypatch):
@@ -761,12 +813,63 @@ def test_state_update_reports_health(can_mock, caplog, monkeypatch):
     driver = SingleArmDriver("right_arm")
 
     # Past the check interval, so the fault is not hidden by the throttle.
-    clock[0] += driver_module.HEALTH_CHECK_INTERVAL_S * 2
+    clock[0] += health_module.HEALTH_CHECK_INTERVAL_S * 2
     driver.openarm.bus.bus_off.count = 1
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
         driver.fetch_state()
 
     assert any("bus_off" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("gripper_posforce", [True, False])
+def test_health_monitor_created_on_init(can_mock, monkeypatch, gripper_posforce):
+    monkeypatch.setattr(
+        "openarm_driver.config.Config.get_gripper_posforce",
+        lambda self: gripper_posforce,
+    )
+    # CanMock hands itself out for every collection, so the gripper gets one
+    # of its own here to show which collection the gripper axis reads.
+    gripper = CollectionFake(LinkStatsFake(), MotorStub())
+    monkeypatch.setattr(CanMock, "get_gripper", lambda self: gripper, raising=False)
+    driver = SingleArmDriver("right_arm", can_interface="can1")
+
+    monitor = driver._health_monitor
+    assert isinstance(monitor, _HealthMonitor)
+    assert monitor.openarm is driver.openarm
+    assert monitor.arm_side == "right_arm"
+    assert monitor.can_interface == "can1"
+    arm = driver.openarm.get_arm()
+    if gripper_posforce:
+        # Seven MIT joints, then the gripper from its own collection.
+        axes = [(f"arm[{i}]", 0, i) for i in range(7)] + [("gripper", 1, 0)]
+        collections = [arm, gripper]
+    else:
+        # The gripper is the eighth MIT motor of the arm.
+        axes = [(f"arm[{i}]", 0, i) for i in range(8)]
+        collections = [arm]
+    assert monitor._axes == axes
+    assert monitor._collections == collections
+
+
+def test_fetch_state_ticks_health_monitor(can_mock, monkeypatch):
+    driver = SingleArmDriver("right_arm")
+    monkeypatch.setattr(driver_module.time, "monotonic", lambda: 123.0)
+    calls = []
+    driver.openarm.recv_all = lambda timeout_us: calls.append("recv_all")
+    driver._health_monitor.check = lambda now: calls.append(("check", now))
+
+    driver.fetch_state()
+
+    # Once per update, after recv_all(), so it judges the replies just read.
+    assert calls == ["recv_all", ("check", 123.0)]
+
+
+def test_get_health_returns_monitor_snapshot(can_mock):
+    driver = SingleArmDriver("right_arm")
+    snapshot = (["ENABLED"] * 8, {"carrier": True})
+    driver._health_monitor.snapshot = lambda: snapshot
+
+    assert driver.get_health() is snapshot
 
 
 def test_can_interface_defaults_to_config(can_mock):
@@ -779,33 +882,32 @@ def test_can_interface_can_be_overridden(can_mock):
     assert driver.can_interface == "can0"
 
 
-def test_repeating_counter_is_reported_once_then_summarised(caplog, monkeypatch):
+def test_repeating_counter_is_reported_once_then_summarised(caplog):
     # write_other advances once per failed frame, so an interface that is down
     # moves it several times per cycle. Reporting each increment buried the
     # rest of the log under one line per frame.
-    clock = [100.0]
-    monkeypatch.setattr(driver_module.time, "monotonic", lambda: clock[0])
+    now = 100.0
     bus = BusFake()
-    driver = make_health_driver(OpenArmFake(bus))
+    monitor = _HealthMonitor(OpenArmFake(bus), "right_arm", "can0", [], [])
 
     bus.write_other.count = 8
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(clock[0])
+        monitor._log_bus_health(now)
     assert sum("write_other" in r.getMessage() for r in caplog.records) == 1
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
         for _ in range(50):
-            clock[0] += 0.01
+            now += 0.01
             bus.write_other.count += 8
-            driver._log_bus_health(clock[0])
+            monitor._log_bus_health(now)
     assert caplog.records == []
 
     # Suppressed increments accumulate rather than being lost.
-    clock[0] += driver_module.FAULT_LOG_COOLDOWN_S
+    now += health_module.FAULT_LOG_COOLDOWN_S
     bus.write_other.count += 8
     with caplog.at_level(logging.WARNING, logger="openarm_driver.driver"):
-        driver._log_bus_health(clock[0])
+        monitor._log_bus_health(now)
     assert any("+408" in r.getMessage() for r in caplog.records), [
         r.getMessage() for r in caplog.records
     ]
